@@ -62,3 +62,6 @@ Labels* load_labels(const char* filename);
 void free_images(Images* images);
 void free_labels(Labels* labels);
 Layers* model_layers();
+Vector* model(Vector* input, Layers* layers, Vector** a1_out, Vector** a2_out);
+void back_propagate(Vector* input, Vector* a1, Vector* a2, Vector* output,
+                    int target, Layers* layers, double learningRate);
