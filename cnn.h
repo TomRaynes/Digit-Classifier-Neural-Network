@@ -14,6 +14,11 @@
 // and the training loop augments each sample with a random affine transform so
 // the model sees many stroke positions/sizes/rotations rather than only the
 // centred, size-normalised MNIST canonical form.
+//
+// Training is data-parallel: the samples of a mini-batch are processed
+// concurrently, each worker accumulating into its own Grads buffer (weights are
+// only read during forward/backward), then the gradients are reduced and a
+// single averaged momentum-SGD step is applied. See train_cnn.c.
 // ---------------------------------------------------------------------------
 
 #define CNN_WEIGHTS_PATH "cnn.weights"
@@ -27,9 +32,7 @@ typedef struct {
     int inC, outC, kH, kW, pad;
     double* weights;         // outC * inC * kH * kW
     double* biases;          // outC
-    double* dW;              // gradient accumulators, same shapes
-    double* db;
-    double* vW;              // momentum velocities, same shapes
+    double* vW;              // momentum velocities, same shapes (optimiser state)
     double* vb;
 } ConvLayer;
 
@@ -37,8 +40,6 @@ typedef struct {
     int inSize, outSize;
     double* weights;         // outSize * inSize
     double* biases;          // outSize
-    double* dW;
-    double* db;
     double* vW;
     double* vb;
 } DenseLayer;
@@ -48,6 +49,14 @@ typedef struct {
     ConvLayer* conv2;
     DenseLayer* fc;
 } CNN;
+
+// Per-worker gradient accumulators, kept separate from the model parameters so
+// many workers can accumulate concurrently without contention.
+typedef struct {
+    double* c1_dW; double* c1_db;
+    double* c2_dW; double* c2_db;
+    double* fc_dW; double* fc_db;
+} Grads;
 
 // Activations cached during the forward pass, consumed by the backward pass.
 typedef struct {
@@ -65,18 +74,25 @@ typedef struct {
 Tensor* tensor_new(int channels, int height, int width);   // zero-initialised
 void    tensor_free(Tensor* t);
 
-// Layer primitives (layers.c)
+// Layer primitives (layers.c). Backward/step take explicit gradient buffers so
+// the layer struct itself stays read-only during the parallel region.
 ConvLayer*  conv_new(int inC, int outC, int k, int pad);
 void        conv_free(ConvLayer* L);
+int         conv_wn(const ConvLayer* L);     // weight element count
 Tensor*     conv_forward(ConvLayer* L, const Tensor* in);
-Tensor*     conv_backward(ConvLayer* L, const Tensor* in, const Tensor* dOut);
-void        conv_step(ConvLayer* L, double lr, double momentum);
+Tensor*     conv_backward(ConvLayer* L, const Tensor* in, const Tensor* dOut,
+                          double* dW, double* db);
+void        conv_step(ConvLayer* L, const double* dW, const double* db,
+                      double lr, double momentum);
 
 DenseLayer* dense_new(int inSize, int outSize);
 void        dense_free(DenseLayer* L);
+int         dense_wn(const DenseLayer* L);
 double*     dense_forward(DenseLayer* L, const double* in);
-double*     dense_backward(DenseLayer* L, const double* in, const double* dOut);
-void        dense_step(DenseLayer* L, double lr, double momentum);
+double*     dense_backward(DenseLayer* L, const double* in, const double* dOut,
+                           double* dW, double* db);
+void        dense_step(DenseLayer* L, const double* dW, const double* db,
+                       double lr, double momentum);
 
 void    relu_forward_inplace(Tensor* t);
 void    relu_backward_inplace(Tensor* dOut, const Tensor* postRelu);
@@ -90,11 +106,17 @@ CNN*         cnn_new(void);
 void         cnn_free(CNN* net);
 Activations* cnn_forward(CNN* net, Tensor* x);
 void         activations_free(Activations* a);
-void         cnn_backward(CNN* net, Activations* a, int target);  // accumulate grads
-void         cnn_step(CNN* net, double lr, double momentum);      // apply + reset grads
+void         cnn_backward(CNN* net, Activations* a, int target, Grads* g);  // accumulate into g
+void         cnn_step(CNN* net, const Grads* g, double lr, double momentum); // apply one step
 int          cnn_predict(const Activations* a);     // argmax of probs
 void         cnn_save(const CNN* net, const char* path);
 void         cnn_load(CNN* net, const char* path);
+
+// Gradient accumulators (cnn.c)
+Grads* grads_new(const CNN* net);
+void   grads_free(Grads* g);
+void   grads_zero(const CNN* net, Grads* g);
+void   grads_add(const CNN* net, Grads* dst, const Grads* src);
 
 // Augmentation (augment.c)
 // Build a normalised 1xHxW input tensor from a raw MNIST image. When augment

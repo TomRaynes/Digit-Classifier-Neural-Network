@@ -20,6 +20,10 @@ static double* zeros(int n) {
 
 // ----- Convolution (stride 1, 'same' padding) ------------------------------
 
+int conv_wn(const ConvLayer* L) {
+    return L->outC * L->inC * L->kH * L->kW;
+}
+
 ConvLayer* conv_new(int inC, int outC, int k, int pad) {
     ConvLayer* L = malloc(sizeof(ConvLayer));
     L->inC = inC;
@@ -30,10 +34,8 @@ ConvLayer* conv_new(int inC, int outC, int k, int pad) {
 
     int wn = outC * inC * k * k;
     L->weights = zeros(wn);
-    L->dW = zeros(wn);
     L->vW = zeros(wn);
     L->biases = zeros(outC);
-    L->db = zeros(outC);
     L->vb = zeros(outC);
 
     he_init(L->weights, wn, inC * k * k);
@@ -41,8 +43,8 @@ ConvLayer* conv_new(int inC, int outC, int k, int pad) {
 }
 
 void conv_free(ConvLayer* L) {
-    free(L->weights); free(L->dW); free(L->vW);
-    free(L->biases);  free(L->db); free(L->vb);
+    free(L->weights); free(L->vW);
+    free(L->biases);  free(L->vb);
     free(L);
 }
 
@@ -74,8 +76,9 @@ Tensor* conv_forward(ConvLayer* L, const Tensor* in) {
     return out;
 }
 
-// Accumulates dW and db; returns gradient w.r.t. the input.
-Tensor* conv_backward(ConvLayer* L, const Tensor* in, const Tensor* dOut) {
+// Accumulates into the caller-supplied dW/db; returns gradient w.r.t. the input.
+Tensor* conv_backward(ConvLayer* L, const Tensor* in, const Tensor* dOut,
+                      double* dW, double* db) {
     int H = in->height, W = in->width;
     Tensor* dIn = tensor_new(in->channels, H, W);  // zeroed
 
@@ -83,7 +86,7 @@ Tensor* conv_backward(ConvLayer* L, const Tensor* in, const Tensor* dOut) {
         for (int oy = 0; oy < H; oy++) {
             for (int ox = 0; ox < W; ox++) {
                 double g = dOut->data[(oc * H + oy) * W + ox];
-                L->db[oc] += g;
+                db[oc] += g;
                 for (int ic = 0; ic < L->inC; ic++) {
                     for (int ky = 0; ky < L->kH; ky++) {
                         int iy = oy + ky - L->pad;
@@ -93,7 +96,7 @@ Tensor* conv_backward(ConvLayer* L, const Tensor* in, const Tensor* dOut) {
                             if (ix < 0 || ix >= W) continue;
                             int widx = ((oc * L->inC + ic) * L->kH + ky) * L->kW + kx;
                             int xidx = (ic * H + iy) * W + ix;
-                            L->dW[widx] += g * in->data[xidx];
+                            dW[widx] += g * in->data[xidx];
                             dIn->data[xidx] += g * L->weights[widx];
                         }
                     }
@@ -104,21 +107,24 @@ Tensor* conv_backward(ConvLayer* L, const Tensor* in, const Tensor* dOut) {
     return dIn;
 }
 
-void conv_step(ConvLayer* L, double lr, double momentum) {
-    int wn = L->outC * L->inC * L->kH * L->kW;
+void conv_step(ConvLayer* L, const double* dW, const double* db,
+               double lr, double momentum) {
+    int wn = conv_wn(L);
     for (int i = 0; i < wn; i++) {
-        L->vW[i] = momentum * L->vW[i] - lr * L->dW[i];
+        L->vW[i] = momentum * L->vW[i] - lr * dW[i];
         L->weights[i] += L->vW[i];
-        L->dW[i] = 0;
     }
     for (int o = 0; o < L->outC; o++) {
-        L->vb[o] = momentum * L->vb[o] - lr * L->db[o];
+        L->vb[o] = momentum * L->vb[o] - lr * db[o];
         L->biases[o] += L->vb[o];
-        L->db[o] = 0;
     }
 }
 
 // ----- Dense / fully connected ---------------------------------------------
+
+int dense_wn(const DenseLayer* L) {
+    return L->outSize * L->inSize;
+}
 
 DenseLayer* dense_new(int inSize, int outSize) {
     DenseLayer* L = malloc(sizeof(DenseLayer));
@@ -127,10 +133,8 @@ DenseLayer* dense_new(int inSize, int outSize) {
 
     int wn = outSize * inSize;
     L->weights = zeros(wn);
-    L->dW = zeros(wn);
     L->vW = zeros(wn);
     L->biases = zeros(outSize);
-    L->db = zeros(outSize);
     L->vb = zeros(outSize);
 
     he_init(L->weights, wn, inSize);
@@ -138,8 +142,8 @@ DenseLayer* dense_new(int inSize, int outSize) {
 }
 
 void dense_free(DenseLayer* L) {
-    free(L->weights); free(L->dW); free(L->vW);
-    free(L->biases);  free(L->db); free(L->vb);
+    free(L->weights); free(L->vW);
+    free(L->biases);  free(L->vb);
     free(L);
 }
 
@@ -156,12 +160,13 @@ double* dense_forward(DenseLayer* L, const double* in) {
     return out;
 }
 
-double* dense_backward(DenseLayer* L, const double* in, const double* dOut) {
+double* dense_backward(DenseLayer* L, const double* in, const double* dOut,
+                       double* dW, double* db) {
     double* dIn = calloc(L->inSize, sizeof(double));
     for (int o = 0; o < L->outSize; o++) {
         double g = dOut[o];
-        L->db[o] += g;
-        double* dRow = &L->dW[o * L->inSize];
+        db[o] += g;
+        double* dRow = &dW[o * L->inSize];
         const double* wRow = &L->weights[o * L->inSize];
         for (int f = 0; f < L->inSize; f++) {
             dRow[f] += g * in[f];
@@ -171,17 +176,16 @@ double* dense_backward(DenseLayer* L, const double* in, const double* dOut) {
     return dIn;
 }
 
-void dense_step(DenseLayer* L, double lr, double momentum) {
-    int wn = L->outSize * L->inSize;
+void dense_step(DenseLayer* L, const double* dW, const double* db,
+                double lr, double momentum) {
+    int wn = dense_wn(L);
     for (int i = 0; i < wn; i++) {
-        L->vW[i] = momentum * L->vW[i] - lr * L->dW[i];
+        L->vW[i] = momentum * L->vW[i] - lr * dW[i];
         L->weights[i] += L->vW[i];
-        L->dW[i] = 0;
     }
     for (int o = 0; o < L->outSize; o++) {
-        L->vb[o] = momentum * L->vb[o] - lr * L->db[o];
+        L->vb[o] = momentum * L->vb[o] - lr * db[o];
         L->biases[o] += L->vb[o];
-        L->db[o] = 0;
     }
 }
 
