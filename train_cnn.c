@@ -2,11 +2,22 @@
 #include <unistd.h>
 #include <dispatch/dispatch.h>
 
-#define EPOCHS 5
-#define LEARNING_RATE 0.01
-#define MOMENTUM 0.9
-#define BATCH_SIZE 64           // samples per step, processed in parallel
-#define VAL_SIZE 10000          // last samples held out for validation
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define EPOCHS 30                // default; override with 2nd CLI arg
+#define LR_MAX 0.001             // Adam base learning rate (cosine-decayed)
+#define LR_MIN 0.00005           // floor of the cosine schedule
+#define BATCH_SIZE 64            // samples per step, processed in parallel
+#define VAL_SIZE 10000           // last samples held out for validation
+
+// Cosine-annealed learning rate: LR_MAX at epoch 0 -> LR_MIN at the last epoch.
+static double lr_schedule(int epoch, int epochs) {
+    if (epochs <= 1) return LR_MAX;
+    double frac = (double) epoch / (epochs - 1);
+    return LR_MIN + 0.5 * (LR_MAX - LR_MIN) * (1.0 + cos(M_PI * frac));
+}
 
 static void shuffle(int* order, int n) {
     for (int i = n - 1; i > 0; i--) {
@@ -18,6 +29,31 @@ static void shuffle(int* order, int n) {
 }
 
 static int imin(int a, int b) { return a < b ? a : b; }
+
+static double now_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+// Live, in-place progress bar for the current epoch (redraws on one line).
+static void print_progress(int epoch, int epochs, int done, int total,
+                           double avgLoss, double trainAcc,
+                           double imgPerSec, double eta) {
+    const int width = 28;
+    double frac = total > 0 ? (double) done / total : 1.0;
+    if (frac > 1.0) frac = 1.0;
+    int filled = (int) (frac * width);
+
+    char bar[width + 1];
+    for (int i = 0; i < width; i++) bar[i] = i < filled ? '#' : '.';
+    bar[width] = '\0';
+
+    printf("\rEpoch %d/%d [%s] %3.0f%%  %6d/%-6d  loss %.4f  acc %5.2f%%  %5.0f img/s  ETA %4.1fs ",
+           epoch, epochs, bar, frac * 100.0, done, total,
+           avgLoss, trainAcc, imgPerSec, eta);
+    fflush(stdout);
+}
 
 // ----- Parallel mini-batch ------------------------------------------------
 // Each worker owns one Grads buffer and processes a contiguous slice of the
@@ -122,10 +158,12 @@ int main(int argc, char** argv) {
     int valSize = VAL_SIZE < total ? VAL_SIZE : total / 5;
     int trainSize = total - valSize;
 
-    // Optional first arg caps samples per epoch (and validation) for a quick
-    // smoke test, e.g. `./train_cnn 2000`.
+    // Optional args: [1] caps samples per epoch (and validation), [2] overrides
+    // the epoch count. Both are mainly for quick smoke tests,
+    // e.g. `./train_cnn 3000 3`.
     int trainCap = trainSize;
     int valCap = valSize;
+    int epochs = EPOCHS;
     if (argc > 1) {
         int cap = atoi(argv[1]);
         if (cap > 0) {
@@ -133,14 +171,19 @@ int main(int argc, char** argv) {
             valCap = imin(cap, valCap);
         }
     }
+    if (argc > 2) {
+        int e = atoi(argv[2]);
+        if (e > 0) epochs = e;
+    }
 
     int numWorkers = imin((int) sysconf(_SC_NPROCESSORS_ONLN), BATCH_SIZE);
     if (numWorkers < 1) numWorkers = 1;
     dispatch_queue_t queue =
         dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
 
-    printf("Training on %d images, validating on %d (held out), %d workers\n",
-           trainCap, valCap, numWorkers);
+    printf("Training on %d images, validating on %d (held out), "
+           "%d epochs, %d workers\n",
+           trainCap, valCap, epochs, numWorkers);
 
     // One reusable gradient buffer per worker.
     Grads** grads = malloc(numWorkers * sizeof(Grads*));
@@ -151,11 +194,17 @@ int main(int argc, char** argv) {
     int* order = malloc(trainSize * sizeof(int));
     for (int i = 0; i < trainSize; i++) order[i] = i;
 
-    for (int epoch = 0; epoch < EPOCHS; epoch++) {
+    int adamStep = 0;  // global Adam timestep, incremented once per batch update
+
+    for (int epoch = 0; epoch < epochs; epoch++) {
         shuffle(order, trainSize);
+        double lr = lr_schedule(epoch, epochs);
 
         double sumLoss = 0;
         int correct = 0;
+        int done = 0;
+        double epochStart = now_seconds();
+        double lastDraw = 0;
 
         for (int base = 0; base < trainCap; base += BATCH_SIZE) {
             int batchLen = imin(BATCH_SIZE, trainCap - base);
@@ -166,21 +215,43 @@ int main(int argc, char** argv) {
                             grads, lossOut, correctOut, 1};
             dispatch_apply_f(nw, queue, &job, batch_worker);
 
-            // Reduce per-worker gradients into grads[0], then one averaged step.
+            // Reduce per-worker gradients into grads[0], average over the
+            // batch, then apply one Adam step.
             for (int w = 1; w < nw; w++) grads_add(net, grads[0], grads[w]);
-            cnn_step(net, grads[0], LEARNING_RATE / batchLen, MOMENTUM);
+            grads_scale(net, grads[0], 1.0 / batchLen);
+            adamStep++;
+            cnn_step(net, grads[0], lr, adamStep);
 
             for (int w = 0; w < nw; w++) {
                 sumLoss += lossOut[w];
                 correct += correctOut[w];
             }
+            done += batchLen;
+
+            // Redraw at most ~10x/sec (and always on the final batch) to keep
+            // the bar smooth without flooding the console.
+            double elapsed = now_seconds() - epochStart;
+            int last = (base + BATCH_SIZE >= trainCap);
+            if (elapsed - lastDraw >= 0.1 || last) {
+                lastDraw = elapsed;
+                double imgPerSec = elapsed > 0 ? done / elapsed : 0;
+                double eta = imgPerSec > 0 ? (trainCap - done) / imgPerSec : 0;
+                print_progress(epoch + 1, epochs, done, trainCap,
+                               sumLoss / done, 100.0 * correct / done,
+                               imgPerSec, eta);
+            }
         }
 
+        printf("\rEpoch %d/%d  validating...%50s", epoch + 1, epochs, "");
+        fflush(stdout);
         double valAcc = evaluate(net, images, labels, trainSize, valCap,
                                  numWorkers, queue);
-        printf("Epoch %d/%d: loss = %.4f, train acc = %.2f%%, val acc = %.2f%%\n",
-               epoch + 1, EPOCHS, sumLoss / trainCap,
-               100.0 * correct / trainCap, valAcc);
+        double epochTime = now_seconds() - epochStart;
+
+        // Overwrite the progress bar with the final one-line epoch summary.
+        printf("\rEpoch %d/%d  done in %5.1fs  lr %.5f  loss %.4f  train acc %5.2f%%  val acc %5.2f%%%12s\n",
+               epoch + 1, epochs, epochTime, lr, sumLoss / trainCap,
+               100.0 * correct / trainCap, valAcc, "");
     }
 
     cnn_save(net, CNN_WEIGHTS_PATH);

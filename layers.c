@@ -1,5 +1,9 @@
 #include "cnn.h"
 
+#define ADAM_B1 0.9
+#define ADAM_B2 0.999
+#define ADAM_EPS 1e-8
+
 // He-style uniform init: limit = sqrt(6 / fan_in), suited to ReLU layers.
 static void he_init(double* w, int n, int fanIn) {
     double limit = sqrt(6.0 / fanIn);
@@ -18,6 +22,20 @@ static double* zeros(int n) {
     return p;
 }
 
+// Adam update for one parameter array. t is the 1-based step count.
+static void adam_update(double* w, double* m1, double* m2, const double* g,
+                        int n, double lr, int t) {
+    double bc1 = 1.0 - pow(ADAM_B1, t);
+    double bc2 = 1.0 - pow(ADAM_B2, t);
+    for (int i = 0; i < n; i++) {
+        m1[i] = ADAM_B1 * m1[i] + (1.0 - ADAM_B1) * g[i];
+        m2[i] = ADAM_B2 * m2[i] + (1.0 - ADAM_B2) * g[i] * g[i];
+        double mhat = m1[i] / bc1;
+        double vhat = m2[i] / bc2;
+        w[i] -= lr * mhat / (sqrt(vhat) + ADAM_EPS);
+    }
+}
+
 // ----- Convolution (stride 1, 'same' padding) ------------------------------
 
 int conv_wn(const ConvLayer* L) {
@@ -34,17 +52,19 @@ ConvLayer* conv_new(int inC, int outC, int k, int pad) {
 
     int wn = outC * inC * k * k;
     L->weights = zeros(wn);
-    L->vW = zeros(wn);
+    L->m1W = zeros(wn);
+    L->m2W = zeros(wn);
     L->biases = zeros(outC);
-    L->vb = zeros(outC);
+    L->m1b = zeros(outC);
+    L->m2b = zeros(outC);
 
     he_init(L->weights, wn, inC * k * k);
     return L;
 }
 
 void conv_free(ConvLayer* L) {
-    free(L->weights); free(L->vW);
-    free(L->biases);  free(L->vb);
+    free(L->weights); free(L->m1W); free(L->m2W);
+    free(L->biases);  free(L->m1b); free(L->m2b);
     free(L);
 }
 
@@ -108,16 +128,9 @@ Tensor* conv_backward(ConvLayer* L, const Tensor* in, const Tensor* dOut,
 }
 
 void conv_step(ConvLayer* L, const double* dW, const double* db,
-               double lr, double momentum) {
-    int wn = conv_wn(L);
-    for (int i = 0; i < wn; i++) {
-        L->vW[i] = momentum * L->vW[i] - lr * dW[i];
-        L->weights[i] += L->vW[i];
-    }
-    for (int o = 0; o < L->outC; o++) {
-        L->vb[o] = momentum * L->vb[o] - lr * db[o];
-        L->biases[o] += L->vb[o];
-    }
+               double lr, int t) {
+    adam_update(L->weights, L->m1W, L->m2W, dW, conv_wn(L), lr, t);
+    adam_update(L->biases, L->m1b, L->m2b, db, L->outC, lr, t);
 }
 
 // ----- Dense / fully connected ---------------------------------------------
@@ -133,17 +146,19 @@ DenseLayer* dense_new(int inSize, int outSize) {
 
     int wn = outSize * inSize;
     L->weights = zeros(wn);
-    L->vW = zeros(wn);
+    L->m1W = zeros(wn);
+    L->m2W = zeros(wn);
     L->biases = zeros(outSize);
-    L->vb = zeros(outSize);
+    L->m1b = zeros(outSize);
+    L->m2b = zeros(outSize);
 
     he_init(L->weights, wn, inSize);
     return L;
 }
 
 void dense_free(DenseLayer* L) {
-    free(L->weights); free(L->vW);
-    free(L->biases);  free(L->vb);
+    free(L->weights); free(L->m1W); free(L->m2W);
+    free(L->biases);  free(L->m1b); free(L->m2b);
     free(L);
 }
 
@@ -177,16 +192,9 @@ double* dense_backward(DenseLayer* L, const double* in, const double* dOut,
 }
 
 void dense_step(DenseLayer* L, const double* dW, const double* db,
-                double lr, double momentum) {
-    int wn = dense_wn(L);
-    for (int i = 0; i < wn; i++) {
-        L->vW[i] = momentum * L->vW[i] - lr * dW[i];
-        L->weights[i] += L->vW[i];
-    }
-    for (int o = 0; o < L->outSize; o++) {
-        L->vb[o] = momentum * L->vb[o] - lr * db[o];
-        L->biases[o] += L->vb[o];
-    }
+                double lr, int t) {
+    adam_update(L->weights, L->m1W, L->m2W, dW, dense_wn(L), lr, t);
+    adam_update(L->biases, L->m1b, L->m2b, db, L->outSize, lr, t);
 }
 
 // ----- Activations & pooling -----------------------------------------------
