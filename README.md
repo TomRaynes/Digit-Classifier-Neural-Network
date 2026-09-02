@@ -2,14 +2,12 @@
 
 <p align="center">
   <em>A convolutional neural network written from scratch in C.<br>
-  No ML framework, no autodiff, no BLAS — just libc and hand-derived calculus.</em>
+  No ML framework, no autodiff, no BLAS — just the C standard library and hand-derived calculus.</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/C-99-555555?style=flat-square" alt="C99">
-  <img src="https://img.shields.io/badge/test%20accuracy-99.46%25-1f6f4a?style=flat-square" alt="99.46% test accuracy">
-  <img src="https://img.shields.io/badge/dependencies-none-555555?style=flat-square" alt="No dependencies">
-  <img src="https://img.shields.io/badge/parameters-421%2C642-555555?style=flat-square" alt="421,642 parameters">
+  <img src="assets/example.gif" width="720"
+       alt="Drawing digits in the browser demo: the prediction and full softmax distribution update the moment each stroke ends">
 </p>
 
 ---
@@ -22,9 +20,6 @@ multithreading.
 
 It classifies handwritten digits with **99.46% accuracy on the 10,000 MNIST test
 images it never saw during training** — 54 mistakes out of 10,000.
-
-<!-- Nice spot for a screenshot or GIF of the drawing demo:
-     ![demo](web/demo.gif) -->
 
 ## Try it
 
