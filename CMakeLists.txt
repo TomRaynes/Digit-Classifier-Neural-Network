@@ -18,3 +18,11 @@ add_executable(train_cnn
         layers.c
         cnn.c
         augment.c)
+
+add_executable(serve
+        nn.h
+        cnn.h
+        serve.c
+        tensor.c
+        layers.c
+        cnn.c)

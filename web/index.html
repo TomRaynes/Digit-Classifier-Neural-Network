@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Digit Classifier</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    font-family: -apple-system, system-ui, sans-serif;
+    background: #111; color: #eee; margin: 0;
+    display: flex; flex-direction: column; align-items: center; gap: 18px;
+    padding: 28px;
+  }
+  h1 { font-weight: 600; font-size: 20px; margin: 0; }
+  .row { display: flex; gap: 28px; align-items: flex-start; flex-wrap: wrap; justify-content: center; }
+  #pad {
+    background: #000; border-radius: 12px; touch-action: none; cursor: crosshair;
+    box-shadow: 0 0 0 1px #333;
+  }
+  .panel { display: flex; flex-direction: column; gap: 12px; min-width: 240px; }
+  #pred { font-size: 96px; font-weight: 700; line-height: 1; text-align: center; min-height: 96px; }
+  .hint { color: #888; font-size: 13px; text-align: center; }
+  .bars { display: grid; grid-template-columns: 18px 1fr 48px; gap: 6px 8px; align-items: center; }
+  .bars .lab { color: #aaa; text-align: right; font-variant-numeric: tabular-nums; }
+  .track { background: #222; border-radius: 4px; height: 14px; overflow: hidden; }
+  .fill { background: #4f8cff; height: 100%; width: 0; transition: width .12s ease; }
+  .pct { color: #888; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .top .fill { background: #3ad07a; }
+  button {
+    font: inherit; color: #eee; background: #2a2a2a; border: 1px solid #444;
+    border-radius: 8px; padding: 8px 16px; cursor: pointer;
+  }
+  button:hover { background: #333; }
+  .feed { display: flex; gap: 10px; align-items: center; }
+  #preview { background:#000; border-radius:6px; image-rendering: pixelated; box-shadow: 0 0 0 1px #333; }
+</style>
+</head>
+<body>
+  <h1>Draw a digit (0–9)</h1>
+  <div class="row">
+    <div class="panel">
+      <canvas id="pad" width="280" height="280"></canvas>
+      <div class="feed">
+        <button id="clear">Clear</button>
+        <span class="hint">model sees →</span>
+        <canvas id="preview" width="56" height="56"></canvas>
+      </div>
+    </div>
+    <div class="panel">
+      <div id="pred">–</div>
+      <div class="hint">prediction</div>
+      <div class="bars" id="bars"></div>
+    </div>
+  </div>
+
+<script>
+const pad = document.getElementById('pad');
+const ctx = pad.getContext('2d', { willReadFrequently: true });
+const preview = document.getElementById('preview');
+const pctx = preview.getContext('2d');
+const SIZE = 280, N = 28, BOX = 20;   // scale the digit to fit a 20px box (MNIST-style)
+
+function clearPad() {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, SIZE, SIZE);
+  document.getElementById('pred').textContent = '–';
+  pctx.clearRect(0, 0, preview.width, preview.height);
+  buildBars(new Array(10).fill(0), -1);
+}
+
+// --- drawing ---
+ctx.lineWidth = 22;
+ctx.lineCap = 'round';
+ctx.lineJoin = 'round';
+ctx.strokeStyle = '#fff';
+let drawing = false, lastX = 0, lastY = 0;
+
+function pos(e) {
+  const r = pad.getBoundingClientRect();
+  const t = e.touches ? e.touches[0] : e;
+  return { x: (t.clientX - r.left) * SIZE / r.width,
+           y: (t.clientY - r.top) * SIZE / r.height };
+}
+function start(e) { drawing = true; const p = pos(e); lastX = p.x; lastY = p.y; e.preventDefault(); }
+function move(e) {
+  if (!drawing) return;
+  const p = pos(e);
+  ctx.beginPath(); ctx.moveTo(lastX, lastY); ctx.lineTo(p.x, p.y); ctx.stroke();
+  lastX = p.x; lastY = p.y; e.preventDefault();
+}
+function end() { if (!drawing) return; drawing = false; predict(); }
+
+pad.addEventListener('mousedown', start);
+pad.addEventListener('mousemove', move);
+window.addEventListener('mouseup', end);
+pad.addEventListener('touchstart', start);
+pad.addEventListener('touchmove', move);
+pad.addEventListener('touchend', end);
+document.getElementById('clear').addEventListener('click', clearPad);
+
+// --- preprocessing: crop to ink, scale to 20px, centre by centre-of-mass ---
+function buildInput() {
+  const img = ctx.getImageData(0, 0, SIZE, SIZE).data;
+  const intensity = new Float32Array(SIZE * SIZE);
+  let minX = SIZE, minY = SIZE, maxX = -1, maxY = -1;
+  let mass = 0, cx = 0, cy = 0;
+
+  for (let y = 0; y < SIZE; y++) {
+    for (let x = 0; x < SIZE; x++) {
+      const v = img[(y * SIZE + x) * 4] / 255;  // white stroke on black
+      intensity[y * SIZE + x] = v;
+      if (v > 0.05) {
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        mass += v; cx += v * x; cy += v * y;
+      }
+    }
+  }
+  if (maxX < 0) return null;              // nothing drawn
+  cx /= mass; cy /= mass;                 // centre of mass
+
+  const span = Math.max(maxX - minX, maxY - minY) + 1;
+  const scale = BOX / span;               // digit fills ~20px
+
+  // Inverse-map each 28x28 cell back to the drawing, centring CoM at (14,14).
+  const out = new Float32Array(N * N);
+  for (let ty = 0; ty < N; ty++) {
+    for (let tx = 0; tx < N; tx++) {
+      const sx = cx + (tx - N / 2 + 0.5) / scale;
+      const sy = cy + (ty - N / 2 + 0.5) / scale;
+      out[ty * N + tx] = sample(intensity, sx, sy);
+    }
+  }
+  return out;
+}
+
+function sample(buf, x, y) {            // bilinear, 0 outside bounds
+  const x0 = Math.floor(x), y0 = Math.floor(y), x1 = x0 + 1, y1 = y0 + 1;
+  const fx = x - x0, fy = y - y0;
+  const at = (xx, yy) => (xx >= 0 && xx < SIZE && yy >= 0 && yy < SIZE) ? buf[yy * SIZE + xx] : 0;
+  const top = at(x0, y0) * (1 - fx) + at(x1, y0) * fx;
+  const bot = at(x0, y1) * (1 - fx) + at(x1, y1) * fx;
+  return top * (1 - fy) + bot * fy;
+}
+
+function drawPreview(arr) {
+  const im = pctx.createImageData(N, N);
+  for (let i = 0; i < N * N; i++) {
+    const v = Math.round(arr[i] * 255);
+    im.data[i * 4] = im.data[i * 4 + 1] = im.data[i * 4 + 2] = v;
+    im.data[i * 4 + 3] = 255;
+  }
+  const tmp = document.createElement('canvas');
+  tmp.width = tmp.height = N;
+  tmp.getContext('2d').putImageData(im, 0, 0);
+  pctx.imageSmoothingEnabled = false;
+  pctx.drawImage(tmp, 0, 0, preview.width, preview.height);
+}
+
+function buildBars(probs, top) {
+  const bars = document.getElementById('bars');
+  bars.innerHTML = '';
+  for (let i = 0; i < 10; i++) {
+    const lab = document.createElement('div'); lab.className = 'lab'; lab.textContent = i;
+    const track = document.createElement('div'); track.className = 'track' + (i === top ? ' top' : '');
+    const fill = document.createElement('div'); fill.className = 'fill';
+    fill.style.width = (probs[i] * 100).toFixed(1) + '%';
+    track.appendChild(fill);
+    const pct = document.createElement('div'); pct.className = 'pct';
+    pct.textContent = (probs[i] * 100).toFixed(1) + '%';
+    bars.append(lab, track, pct);
+  }
+}
+
+async function predict() {
+  const input = buildInput();
+  if (!input) return;
+  drawPreview(input);
+  try {
+    const res = await fetch('/predict', { method: 'POST', body: JSON.stringify(Array.from(input)) });
+    const data = await res.json();
+    document.getElementById('pred').textContent = data.prediction;
+    buildBars(data.probs, data.prediction);
+  } catch (e) {
+    document.getElementById('pred').textContent = '!';
+  }
+}
+
+clearPad();
+</script>
+</body>
+</html>

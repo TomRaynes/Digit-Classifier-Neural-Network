@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+
+# Build output
+cmake-build-*/
+build/
+*.o
+
+# Compiled binaries (produced by ./run, the CMake targets, and the README's
+# one-liners). Sources are tracked; artefacts are not.
+serve
+train_cnn
+csv_to_idx
+
+# Bulk MNIST source data. The IDX files the project actually loads are tracked;
+# the CSV distribution they are converted from is ~128 MB and is not.
+training_data/full_dataset/*.csv

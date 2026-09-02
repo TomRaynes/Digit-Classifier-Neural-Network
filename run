@@ -1,0 +1,11 @@
+#!/bin/sh
+# Build the inference server and start it, then open http://localhost:8080
+#
+# Works from any directory: the server needs cnn.weights and web/index.html
+# relative to the repo root, so we move there first.
+
+set -e
+cd "$(dirname "$0")"
+
+cc -O3 -std=c99 serve.c cnn.c layers.c tensor.c -o serve -lm
+exec ./serve
